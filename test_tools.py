@@ -3,24 +3,21 @@ import base64
 from mistralai import agents
 
 from main import (
-    Aggregation,
-    add_rows,
-    aggregate_by_group,
-    describe_columns,
+    add_records,
+    database_stats,
+    delete_record,
     export_csv,
-    filter_rows,
-    load_csv_dataset,
-    preview_rows,
-    split_dataset,
+    get_record,
+    init_database,
+    list_records,
+    load_csv_base,
+    search_records,
+    split_export,
+    update_record,
 )
 
-CSV = """region;ville;montant;date_vente;client
-Nord;Lille;12000;2025-01-10;Alice
-Sud;Marseille;9500;2025-01-12;Bob
-Nord;Lille;15000;2025-02-03;Chloe
-Sud;Nice;8000;2025-02-14;
-Nord;Dunkerque;7000;2025-03-01;David
-Sud;Marseille;11000;2025-03-05;Emma
+BASE_CSV = """id;nom;type;adresse;ville;code_postal;pays;tel;mail;contact;site_web;marque_distribuee;derniere_date_publication_marque;source_publication_url;source_url;date_ajout;notes
+1;Showroom Exemple;showroom multimarque;10 rue de la Paix;Paris;75002;France;+33 1 42 00 00 00;contact@exemple.fr;Claire Martin;https://exemple.fr;Marque Alpha;2026-01-15;https://alpha.fr/news;https://exemple.fr/brands;2026-11-01;
 """
 
 
@@ -30,70 +27,80 @@ def ctx(sid: str = "s1") -> agents.ToolCallbackContext:
 
 def run() -> None:
     c = ctx()
-    r = load_csv_dataset(c, file_id="f1", file_name="ventes.csv", csv_base64=base64.b64encode(CSV.encode()).decode())
-    assert r["loaded_rows"] == 6 and r["truncated"] is False, r
-    cols = {col["name"]: col for col in r["columns"]}
-    assert "montant" in cols and "region" in cols, cols
 
-    d = describe_columns(c)
-    by = {col["column"]: col for col in d["columns"]}
-    assert by["montant"]["min"] == 7000 and by["montant"]["max"] == 15000, by["montant"]
-    assert by["client"]["null"] == 1, by["client"]
-
-    p = preview_rows(c, n=2)
-    assert p["returned"] == 2 and p["rows"][0]["ville"] == "Lille", p
-
-    f = filter_rows(c, column="region", operator="eq", value="Nord")
-    assert f["matched_rows"] == 3, f
-    f = filter_rows(c, column="montant", operator="ge", value=9500)
-    assert f["matched_rows"] == 4, f
-    f = filter_rows(c, column="client", operator="is_null")
-    assert f["matched_rows"] == 1, f
-    f = filter_rows(c, column="ville", operator="contains", value="LILL")
-    assert f["matched_rows"] == 2, f
+    # init
+    r = init_database(c)
+    assert r["row_count"] == 0 and "marque_distribuee" in r["columns"], r
     try:
-        filter_rows(c, column="inconnue", operator="eq", value="x")
-        raise AssertionError("ToolError attendu")
+        init_database(c)
+        raise AssertionError("ToolError attendu (déjà initialisée)")
     except agents.ToolError as e:
-        assert "inconnue" in str(e), e
+        assert "déjà initialisée" in str(e), e
 
-    a = aggregate_by_group(
+    # load base from Drive
+    r = load_csv_base(c, file_id="f1", file_name="base-showrooms-part-1.csv", csv_base64=base64.b64encode(BASE_CSV.encode()).decode())
+    assert r["added"] == 1 and r["total_rows"] == 1, r
+    # doublon au rechargement
+    r = load_csv_base(c, file_id="f1", file_name="base-showrooms-part-1.csv", csv_base64=base64.b64encode(BASE_CSV.encode()).decode())
+    assert r["added"] == 0 and r["duplicates_skipped"] == 1, r
+
+    # add records
+    r = add_records(
         c,
-        group_by=["region"],
-        aggregations=[Aggregation(column="montant", function="sum"), Aggregation(column="montant", function="mean"), Aggregation(column="ville", function="nunique")],
+        records=[
+            {"nom": "Atelier Mode", "type": "showroom multimarque", "adresse": "5 rue de Turenne", "ville": "Paris", "pays": "France", "tel": "+33 1 44 00 00 00", "mail": "hello@ateliermode.fr", "marque_distribuee": "Marque Beta", "derniere_date_publication_marque": "2026-02-20", "source_publication_url": "https://beta.fr/presse", "source_url": "https://ateliermode.fr"},
+            {"nom": "Atelier Mode", "ville": "Paris", "marque_distribuee": "Marque Beta"},  # doublon
+            {"nom": "Atelier Mode", "ville": "Paris", "marque_distribuee": "Marque Gamma", "mail": "non trouvé", "tel": "non trouvé"},
+        ],
     )
-    rows = {row["region"]: row for row in a["rows"]}
-    assert a["total_groups"] == 2, a
-    assert rows["Nord"]["montant__sum"] == 34000, rows["Nord"]
-    assert rows["Sud"]["montant__sum"] == 28500, rows["Sud"]
-    assert rows["Sud"]["ville__nunique"] == 2, rows["Sud"]
-
+    assert r["added"] == 2 and len(r["duplicates_skipped"]) == 1 and r["row_count"] == 3, r
     try:
-        add_rows(c, rows=[{"region": "Est", "zzz": "x"}])
-        raise AssertionError("ToolError attendu")
+        add_records(c, records=[{"nom_bidon": "X"}])
+        raise AssertionError("ToolError attendu (champ inconnu)")
     except agents.ToolError as e:
-        assert "inconnues" in str(e), e
-    add = add_rows(c, rows=[{"region": "Est", "ville": "Strasbourg", "montant": "20000", "date_vente": "2025-04-01", "client": "Zoe"}])
-    assert add["added"] == 1 and add["row_count"] == 7, add
+        assert "nom_bidon" in str(e), e
+    try:
+        add_records(c, records=[{"ville": "Paris"}])
+        raise AssertionError("ToolError attendu (nom manquant)")
+    except agents.ToolError as e:
+        assert "nom" in str(e), e
 
-    e = export_csv(c, start_row=6, end_row=7)
-    assert e["returned_rows"] == 1 and "Strasbourg" in e["csv"], e
-    assert e["csv"].splitlines()[0].startswith("region"), e["csv"]
-    e2 = export_csv(c)
-    assert e2["returned_rows"] == 7 and e2["truncated"] is False and e2["suggested_file_name"] == "ventes-export.csv", e2
+    # search
+    s = search_records(c, query="atelier")
+    assert s["matched"] == 2, s
+    s = search_records(c, marque="beta")
+    assert s["matched"] == 1, s
+    s = search_records(c, pays="France", ville="paris")
+    assert s["matched"] == 2, s  # la ligne 'Marque Gamma' n'a pas de pays renseigné
+    s = search_records(c, query="gamma")
+    assert s["matched"] == 1, s
 
-    big = "region;ville;montant;date_vente;client\n" + "".join(
-        f"R{i % 5};V{i};{100 + i};2025-01-{(i % 28) + 1:02d};C{i}\n" for i in range(250)
-    )
-    c2 = ctx("s2")
-    load_csv_dataset(c2, file_id="f2", file_name="gros.csv", csv_base64=base64.b64encode(big.encode()).decode())
-    sp = split_dataset(c2, part_rows=100)
-    assert sp["part_count"] == 3 and sp["total_rows"] == 250, sp
-    assert sp["parts"][0]["suggested_file_name"] == "gros-part-1.csv", sp["parts"][0]
-    assert sp["parts"][0]["csv"].count("\n") == 101, sp["parts"][0]["csv"]
-    assert sp["parts"][2]["row_count"] == 50, sp["parts"][2]
+    # list / get / update / delete
+    l = list_records(c, limit=2, offset=1)
+    assert l["total_rows"] == 3 and l["returned"] == 2, l
+    g = get_record(c, record_id=2)
+    assert g["found"] and g["record"]["nom"] == "Atelier Mode", g
+    u = update_record(c, record_id=2, fields={"mail": "contact@ateliermode.fr", "derniere_date_publication_marque": "2026-03-01"})
+    assert u["updated"] and u["record"]["mail"] == "contact@ateliermode.fr", u
+    d = delete_record(c, record_id=3)
+    assert d["deleted"] and d["row_count"] == 2, d
 
-    print("test_tools: OK")
+    # stats
+    st = database_stats(c)
+    assert st["row_count"] == 2 and st["missing_or_non_trouve"]["tel"] == 0, st
+
+    # export / split
+    e = export_csv(c)
+    assert e["returned_rows"] == 2 and e["csv"].startswith("id;nom;type;"), e
+    lines = e["csv"].strip().split("\n")
+    assert len(lines) == 3, lines
+    sp = split_export(c, part_rows=1)
+    assert sp["part_count"] == 2 and sp["parts"][0]["export_hint"] == "export_csv(start_row=0, end_row=1)", sp
+    e2 = export_csv(c, start_row=1, end_row=99)
+    assert e2["returned_rows"] == 1 and e2["truncated"] is False, e2
+
+    print("ALL TOOL TESTS PASSED")
 
 
-run()
+if __name__ == "__main__":
+    run()

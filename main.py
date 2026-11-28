@@ -1,83 +1,223 @@
+"""showroom-distributor-finder
+
+Agent de prospection B2B mode : recherche sur le web (Tavily) les showrooms
+multimarques, distributeurs, agents et espaces wholesale de mode (prêt-à-porter,
+chaussures, accessoires, maroquinerie, joaillerie) dans le monde, et construit une
+base de données structurée, sourcée, exportable en CSV dans Google Drive.
+
+Outils fixes uniquement (pas d'exécution de code arbitraire), base en mémoire de
+session, persistance via de nouveaux fichiers CSV dans Drive (jamais de modification
+des fichiers existants).
+"""
+
 import base64
 import binascii
+import csv
 import io
-import json
-from typing import Annotated, Any, Literal
+import re
+import unicodedata
+from datetime import datetime, timezone
+from typing import Annotated, Any
 
-import pandas as pd
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from mistralai import agents
 
-MAX_LOAD_ROWS = 100_000
-MAX_RETURN_ROWS = 200
-SAMPLE_ROWS = 5
+# ---------------------------------------------------------------------------
+# Schéma fixe de la base de données
+# ---------------------------------------------------------------------------
 
-_DATASETS: dict[str, pd.DataFrame] = {}
-_DATASET_INFO: dict[str, dict[str, Any]] = {}
+SCHEMA = [
+    "id",
+    "nom",
+    "type",
+    "adresse",
+    "ville",
+    "code_postal",
+    "pays",
+    "tel",
+    "mail",
+    "contact",
+    "site_web",
+    "marque_distribuee",
+    "derniere_date_publication_marque",
+    "source_publication_url",
+    "source_url",
+    "date_ajout",
+    "notes",
+]
+
+RECORD_FIELDS = SCHEMA[1:]  # "id" est attribué automatiquement
+
+TYPE_VOCABULARY = (
+    "showroom multimarque, showroom permanent, distributeur, agent commercial, "
+    "boutique officielle, showroom de salon, espace wholesale, autre"
+)
+
+MAX_RECORDS = 5_000
+MAX_RETURN_ROWS = 100
+MAX_EXPORT_ROWS = 100  # ~100 lignes = ~20-25 Ko de CSV, taille fiable pour create_file
+MAX_PART_ROWS = 100
+
+# Base en mémoire, scopée par session (comme csv-data-analyst).
+_DB: dict[str, list[dict[str, Any]]] = {}
+_DB_INFO: dict[str, dict[str, Any]] = {}
 
 
-def _dataset(ctx: agents.ToolCallbackContext) -> tuple[pd.DataFrame, dict[str, Any]]:
-    df = _DATASETS.get(ctx.session.id)
-    if df is None:
-        raise agents.ToolError(
-            "Aucun jeu de données n'est chargé dans cette session. "
-            "Chargez d'abord le fichier CSV avec load_csv_dataset."
-        )
-    return df, _DATASET_INFO[ctx.session.id]
-
-
-def _records(df: pd.DataFrame) -> list[dict[str, Any]]:
-    return json.loads(df.to_json(orient="records", date_format="iso"))
-
-
-def _num(value: Any) -> float | None:
+def _today() -> str:
     try:
-        if value is None or pd.isna(value):
-            return None
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+        return agents.now().astimezone(timezone.utc).strftime("%Y-%m-%d")
+    except Exception:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
-def _coerce_value(column: pd.Series, value: Any) -> Any:
-    if pd.api.types.is_numeric_dtype(column):
-        try:
-            return float(str(value).replace(",", "."))
-        except (TypeError, ValueError):
-            raise agents.ToolError(
-                f"La colonne est numérique: la valeur doit être un nombre, pas {value!r}."
-            )
-    return str(value)
+def _norm(value: Any) -> str:
+    """Normalisation pour la déduplication et la recherche (minuscules, sans accents)."""
+    if value is None:
+        return ""
+    s = unicodedata.normalize("NFKD", str(value))
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
 
 
-class Aggregation(BaseModel):
-    column: str = Field(description="Colonne sur laquelle agréger.")
-    function: Literal["count", "sum", "mean", "median", "min", "max", "std", "nunique"] = Field(
-        description="Fonction d'agrégation autorisée."
+def _db(ctx: agents.ToolCallbackContext) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    rows = _DB.get(ctx.session.id)
+    if rows is None:
+        raise agents.ToolError(
+            "La base n'est pas initialisée dans cette session. "
+            "Appelle d'abord init_database, ou load_csv_base pour reprendre une base existante depuis Drive."
+        )
+    return rows, _DB_INFO[ctx.session.id]
+
+
+def _dedupe_key(rec: dict[str, Any]) -> tuple[str, str, str]:
+    # Une ligne par couple (distributeur, ville, marque distribuée).
+    return (
+        _norm(rec.get("nom")),
+        _norm(rec.get("ville")),
+        _norm(rec.get("marque_distribuee")),
     )
 
 
+def _next_id(rows: list[dict[str, Any]]) -> int:
+    return max((int(r.get("id") or 0) for r in rows), default=0) + 1
+
+
+def _clean_record(raw: dict[str, Any], rid: int) -> dict[str, Any]:
+    rec: dict[str, Any] = {col: "" for col in SCHEMA}
+    rec["id"] = rid
+    for key, value in raw.items():
+        col = _norm_header(key)
+        if col in RECORD_FIELDS:
+            rec[col] = "" if value is None else str(value).strip()
+    if not rec["date_ajout"]:
+        rec["date_ajout"] = _today()
+    return rec
+
+
+def _norm_header(name: Any) -> str:
+    s = unicodedata.normalize("NFKD", str(name))
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")
+
+
+_HEADER_ALIASES = {
+    "name": "nom",
+    "type_": "type",
+    "brand": "marque_distribuee",
+    "marque": "marque_distribuee",
+    "marques": "marque_distribuee",
+    "marque_distribuee": "marque_distribuee",
+    "last_publication_date": "derniere_date_publication_marque",
+    "derniere_date_de_parution_par_marque": "derniere_date_publication_marque",
+    "last_news_date": "derniere_date_publication_marque",
+    "email": "mail",
+    "e_mail": "mail",
+    "phone": "tel",
+    "telephone": "tel",
+    "website": "site_web",
+    "url": "source_url",
+    "source": "source_url",
+    "zip": "code_postal",
+    "cp": "code_postal",
+    "postal_code": "code_postal",
+    "city": "ville",
+    "country": "pays",
+    "address": "adresse",
+    "adresse_postale": "adresse",
+    "contact_name": "contact",
+    "nom_contact": "contact",
+    "added_at": "date_ajout",
+    "date": "date_ajout",
+    "notes": "notes",
+    "id": "id",
+    "nom": "nom",
+    "type": "type",
+    "adresse": "adresse",
+    "ville": "ville",
+    "code_postal": "code_postal",
+    "pays": "pays",
+    "tel": "tel",
+    "mail": "mail",
+    "contact": "contact",
+    "site_web": "site_web",
+    "source_publication_url": "source_publication_url",
+    "source_url": "source_url",
+    "date_ajout": "date_ajout",
+}
+
+
+def _map_header(name: Any) -> str | None:
+    n = _norm_header(name)
+    return _HEADER_ALIASES.get(n, n if n in RECORD_FIELDS or n == "id" else None)
+
+
+# ---------------------------------------------------------------------------
+# Outils fixes de la base de données (session)
+# ---------------------------------------------------------------------------
+
+
 @agents.tool(model_access="direct")
-def load_csv_dataset(
+def init_database(
     ctx: agents.ToolCallbackContext,
     /,
-    file_id: Annotated[
-        str,
-        Field(description="ID du fichier Google Drive, extrait du lien (ex. /file/d/<ID>/view, /open?id=<ID>, ?id=<ID>) ou ID direct."),
-    ],
-    file_name: Annotated[str, Field(description="Nom du fichier (champ title renvoyé par get_file_metadata ou download_file_content).")],
-    csv_base64: Annotated[
-        str,
-        Field(description="Valeur EXACTE du champ content renvoyé par download_file_content (contenu base64). Ne pas la modifier."),
-    ],
-    max_rows: Annotated[int, Field(description="Nombre maximal de lignes conservées.")] = MAX_LOAD_ROWS,
+    force: Annotated[bool, Field(description="True pour réinitialiser une base déjà présente dans la session (efface les lignes en mémoire).")] = False,
 ) -> dict[str, Any]:
-    """Charge dans la session courante un fichier CSV téléchargé depuis Google Drive, et renvoie son résumé (lignes, colonnes, échantillon)."""
+    """Initialise (ou réinitialise) la base de données de showrooms/distributeurs en mémoire de session, avec le schéma fixe. Retourne les colonnes et le nombre de lignes."""
+    existing = _DB.get(ctx.session.id)
+    if existing is not None and not force:
+        raise agents.ToolError(
+            f"La base est déjà initialisée dans cette session ({len(existing)} lignes). "
+            "Utilise force=true uniquement pour tout effacer, ou load_csv_base pour ajouter une base Drive."
+        )
+    _DB[ctx.session.id] = []
+    _DB_INFO[ctx.session.id] = {"created_at": _today(), "source_files": []}
+    return {
+        "initialized": True,
+        "row_count": 0,
+        "columns": SCHEMA,
+        "note": "Schéma fixe. Une ligne = un couple (showroom/distributeur, marque distribuée).",
+    }
+
+
+@agents.tool(model_access="direct")
+def load_csv_base(
+    ctx: agents.ToolCallbackContext,
+    /,
+    file_id: Annotated[str, Field(description="ID du fichier Google Drive (extrait du lien ou renvoyé par search_files).")],
+    file_name: Annotated[str, Field(description="Nom du fichier (champ title de get_file_metadata).")],
+    csv_base64: Annotated[str, Field(description="Valeur EXACTE du champ content renvoyé par download_file_content (base64). Ne pas la modifier.")],
+    max_rows: Annotated[int, Field(description="Nombre maximal de lignes lues dans ce fichier.", ge=1, le=MAX_RECORDS)] = MAX_RECORDS,
+) -> dict[str, Any]:
+    """Charge une base CSV existante depuis Google Drive dans la session (pour continuer/agrandir la base), avec déduplication. Le fichier Drive d'origine n'est jamais modifié."""
+    if _DB.get(ctx.session.id) is None:
+        _DB[ctx.session.id] = []
+        _DB_INFO[ctx.session.id] = {"created_at": _today(), "source_files": []}
+    rows, info = _db(ctx)
     try:
         raw = base64.b64decode(csv_base64, validate=True)
     except (binascii.Error, ValueError) as exc:
-        raise agents.ToolError(f"Le contenu reçu n'est pas du base64 valide ({exc}). Reprenez le champ content de download_file_content tel quel.")
+        raise agents.ToolError(f"Le contenu reçu n'est pas du base64 valide ({exc}). Reprends le champ content de download_file_content tel quel.")
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -85,232 +225,268 @@ def load_csv_dataset(
     if not text.strip():
         raise agents.ToolError("Le fichier téléchargé est vide.")
     try:
-        df = pd.read_csv(io.StringIO(text), sep=None, engine="python")
-    except Exception as exc:
-        raise agents.ToolError(f"Impossible de lire le CSV: {exc}")
-    source_rows = len(df)
-    truncated = source_rows > max_rows
-    if truncated:
-        df = df.head(max_rows)
-    _DATASETS[ctx.session.id] = df
-    _DATASET_INFO[ctx.session.id] = {
-        "file_id": file_id,
-        "file_name": file_name,
-        "source_rows": source_rows,
-        "truncated": truncated,
-    }
-    return {
-        "file_id": file_id,
-        "file_name": file_name,
-        "loaded_rows": len(df),
-        "source_rows": source_rows,
-        "truncated": truncated,
-        "columns": [
-            {
-                "name": str(c),
-                "dtype": str(df[c].dtype),
-                "null_count": int(df[c].isna().sum()),
-                "unique_count": int(df[c].nunique(dropna=True)),
-            }
-            for c in df.columns
-        ],
-        "sample": _records(df.head(SAMPLE_ROWS)),
-    }
-
-
-@agents.tool(model_access="direct")
-def describe_columns(
-    ctx: agents.ToolCallbackContext,
-    /,
-) -> dict[str, Any]:
-    """Décrit chaque colonne du jeu de données chargé: type, valeurs nulles, cardinalité, statistiques (min/max/moyenne pour les nombres) et valeurs les plus fréquentes."""
-    df, info = _dataset(ctx)
-    columns = []
-    for c in df.columns:
-        s = df[c]
-        entry: dict[str, Any] = {
-            "column": str(c),
-            "dtype": str(s.dtype),
-            "non_null": int(s.notna().sum()),
-            "null": int(s.isna().sum()),
-            "unique": int(s.nunique(dropna=True)),
-        }
-        if pd.api.types.is_numeric_dtype(s):
-            entry["min"] = _num(s.min())
-            entry["max"] = _num(s.max())
-            entry["mean"] = _num(s.mean())
-            entry["median"] = _num(s.median())
-        else:
-            top = s.value_counts(dropna=True).head(5)
-            entry["top_values"] = [
-                {"value": (None if pd.isna(idx) else str(idx)), "count": int(cnt)}
-                for idx, cnt in top.items()
-            ]
-        sample = s.dropna().head(5)
-        entry["sample_values"] = [str(v) for v in sample.tolist()]
-        columns.append(entry)
-    return {"file_name": info["file_name"], "rows": len(df), "columns": columns}
-
-
-@agents.tool(model_access="direct")
-def preview_rows(
-    ctx: agents.ToolCallbackContext,
-    /,
-    n: Annotated[int, Field(description="Nombre de lignes à renvoyer (à partir du début).", ge=1, le=100)] = 10,
-) -> dict[str, Any]:
-    """Renvoie les n premières lignes du jeu de données chargé."""
-    df, info = _dataset(ctx)
-    out = df.head(n)
-    return {
-        "file_name": info["file_name"],
-        "total_rows": len(df),
-        "returned": len(out),
-        "rows": _records(out),
-    }
-
-
-@agents.tool(model_access="direct")
-def filter_rows(
-    ctx: agents.ToolCallbackContext,
-    /,
-    column: Annotated[str, Field(description="Colonne à filtrer.")],
-    operator: Annotated[
-        Literal["eq", "ne", "gt", "ge", "lt", "le", "contains", "not_contains", "isin", "not_isin", "is_null", "not_null"],
-        Field(description="Opérateur de comparaison autorisé."),
-    ],
-    value: Annotated[
-        str | list[str] | None,
-        Field(description="Valeur de comparaison (nombre ou texte). Obligatoire sauf pour is_null/not_null. Pour isin/not_isin: liste de valeurs."),
-    ] = None,
-    limit: Annotated[int, Field(description="Nombre maximal de lignes renvoyées.", ge=1, le=MAX_RETURN_ROWS)] = 100,
-) -> dict[str, Any]:
-    """Filtre les lignes du jeu de données chargé avec un opérateur fixe, et renvoie le nombre de lignes correspondantes plus un échantillon."""
-    df, info = _dataset(ctx)
-    if column not in df.columns:
-        raise agents.ToolError(f"Colonne inconnue {column!r}. Colonnes disponibles: {', '.join(str(c) for c in df.columns)}.")
-    s = df[column]
-    if operator in ("is_null", "not_null"):
-        mask = s.isna() if operator == "is_null" else s.notna()
-    elif operator in ("isin", "not_isin"):
-        if value is None:
-            raise agents.ToolError("isin/not_isin exige une liste de valeurs.")
-        values = value if isinstance(value, list) else [value]
-        values = [_coerce_value(s, v) for v in values]
-        mask = s.isin(values)
-        if operator == "not_isin":
-            mask = ~mask
-    else:
-        if value is None:
-            raise agents.ToolError(f"L'opérateur {operator} exige une valeur.")
-        if operator in ("contains", "not_contains"):
-            needle = str(value)
-            mask = s.astype(str).str.contains(needle, case=False, regex=False)
-            if operator == "not_contains":
-                mask = ~mask
-        else:
-            v = _coerce_value(s, value)
-            if operator == "eq":
-                mask = s == v
-            elif operator == "ne":
-                mask = s != v
-            elif operator == "gt":
-                mask = s > v
-            elif operator == "ge":
-                mask = s >= v
-            elif operator == "lt":
-                mask = s < v
-            else:
-                mask = s <= v
-    filtered = df[mask]
-    out = filtered.head(limit)
-    return {
-        "file_name": info["file_name"],
-        "filter": {"column": column, "operator": operator, "value": value},
-        "matched_rows": len(filtered),
-        "total_rows": len(df),
-        "returned": len(out),
-        "rows": _records(out),
-    }
-
-
-@agents.tool(model_access="direct")
-def aggregate_by_group(
-    ctx: agents.ToolCallbackContext,
-    /,
-    group_by: Annotated[list[str], Field(description="Colonnes de groupement (1 ou plusieurs).", min_length=1)],
-    aggregations: Annotated[list[Aggregation], Field(description="Agrégats à calculer par groupe.", min_length=1)],
-    top_n: Annotated[int, Field(description="Nombre maximal de groupes renvoyés.", ge=1, le=MAX_RETURN_ROWS)] = 100,
-) -> dict[str, Any]:
-    """Calcule des agrégats (count, sum, mean, median, min, max, std, nunique) par groupe de lignes du jeu de données chargé."""
-    df, info = _dataset(ctx)
-    unknown = [c for c in group_by if c not in df.columns]
-    if unknown:
+        dialect = csv.Sniffer().sniff(text[:4096], delimiters=";,\t")
+    except csv.Error:
+        dialect = csv.excel
+        dialect.delimiter = ";"
+    reader = csv.DictReader(io.StringIO(text), dialect=dialect)
+    if not reader.fieldnames:
+        raise agents.ToolError("Aucune ligne d'en-tête trouvée dans le CSV.")
+    mapping: dict[str, str | None] = {}
+    unknown_columns: list[str] = []
+    for h in reader.fieldnames:
+        mapped = _map_header(h)
+        mapping[h] = mapped
+        if mapped is None:
+            unknown_columns.append(h)
+    known = {h for h, m in mapping.items() if m is not None}
+    if "nom" not in {m for m in mapping.values() if m}:
         raise agents.ToolError(
-            f"Colonnes de groupement inconnues: {unknown}. Colonnes disponibles: {', '.join(str(c) for c in df.columns)}."
+            f"Le CSV ne contient pas de colonne 'nom' reconnue. En-têtes lus: {list(reader.fieldnames)}. "
+            f"Colonnes attendues: {SCHEMA}."
         )
-    allowed = {"count", "sum", "mean", "median", "min", "max", "std", "nunique"}
-    named: dict[str, tuple[str, str]] = {}
-    for agg in aggregations:
-        col = agg.column if isinstance(agg, Aggregation) else agg["column"]
-        fn = agg.function if isinstance(agg, Aggregation) else agg["function"]
-        if fn not in allowed:
-            raise agents.ToolError(f"Fonction inconnue {fn!r}. Fonctions autorisées: {', '.join(sorted(allowed))}.")
-        if col not in df.columns:
-            raise agents.ToolError(
-                f"Colonne d'agrégation inconnue {col!r}. Colonnes disponibles: {', '.join(str(c) for c in df.columns)}."
-            )
-        if fn not in ("count", "nunique") and not pd.api.types.is_numeric_dtype(df[col]):
-            raise agents.ToolError(
-                f"La colonne {col!r} n'est pas numérique (type {df[col].dtype}) : {fn} ne s'applique pas. "
-                "Utilisez count ou nunique, ou une colonne numérique."
-            )
-        named[f"{col}__{fn}"] = (col, fn)
-    grouped = df.groupby(list(group_by), dropna=False).agg(**named).reset_index()
-    total = len(grouped)
-    out = grouped.head(top_n)
+    parsed = 0
+    added = 0
+    duplicates = 0
+    seen: set[tuple[str, str, str]] = {_dedupe_key(r) for r in rows}
+    for raw_row in reader:
+        parsed += 1
+        if parsed > max_rows:
+            break
+        raw_rec: dict[str, Any] = {}
+        for h, m in mapping.items():
+            if m is not None:
+                raw_rec[m] = raw_row.get(h)
+        if not _norm(raw_rec.get("nom")):
+            continue
+        key = _dedupe_key(raw_rec)
+        if key in seen:
+            duplicates += 1
+            continue
+        seen.add(key)
+        rec = _clean_record(raw_rec, _next_id(rows))
+        # Conserve l'id d'origine si présent et non vide.
+        if raw_rec.get("id"):
+            try:
+                rec["id"] = int(str(raw_rec["id"]).strip())
+            except (TypeError, ValueError):
+                pass
+        rows.append(rec)
+        added += 1
+        if len(rows) >= MAX_RECORDS:
+            break
+    if file_name not in info["source_files"]:
+        info["source_files"].append(file_name)
     return {
-        "file_name": info["file_name"],
-        "group_by": group_by,
-        "aggregations": [f"{a.column if isinstance(a, Aggregation) else a['column']}__{a.function if isinstance(a, Aggregation) else a['function']}" for a in aggregations],
-        "total_groups": total,
-        "returned": len(out),
-        "rows": _records(out),
+        "file_id": file_id,
+        "file_name": file_name,
+        "parsed_rows": parsed,
+        "added": added,
+        "duplicates_skipped": duplicates,
+        "total_rows": len(rows),
+        "unknown_columns_ignored": unknown_columns,
+        "known_columns": sorted(known),
+        "columns": SCHEMA,
+        "truncated": parsed > max_rows or len(rows) >= MAX_RECORDS,
     }
 
 
-MAX_EXPORT_ROWS = 20_000
-MAX_PART_CSV_ROWS = 5_000
-
-
 @agents.tool(model_access="direct")
-def add_rows(
+def add_records(
     ctx: agents.ToolCallbackContext,
     /,
-    rows: Annotated[
+    records: Annotated[
         list[dict[str, Any]],
-        Field(description="Lignes à ajouter : objets {colonne: valeur}. Les clés doivent être des colonnes existantes du jeu chargé ; les colonnes manquantes seront vides."),
+        Field(
+            description=(
+                "Lignes à ajouter : objets {colonne: valeur} avec les colonnes du schéma fixe "
+                f"({', '.join(RECORD_FIELDS)} ; 'id' et 'date_ajout' sont gérés automatiquement). "
+                "Une ligne par couple (showroom/distributeur, marque distribuée). "
+                "Champ non trouvé après recherche : écris 'non trouvé'. Ne jamais inventer de valeur."
+            )
+        ),
     ],
 ) -> dict[str, Any]:
-    """Ajoute des lignes au jeu de données chargé en mémoire (ex : données trouvées lors de recherches dans Drive ou collées par l'utilisateur). Ne modifie jamais le fichier Drive d'origine."""
-    df, info = _dataset(ctx)
-    if not rows:
-        raise agents.ToolError("rows est vide : fournis au moins une ligne {colonne: valeur}.")
-    cols = [str(c) for c in df.columns]
-    unknown = sorted({str(k) for r in rows for k in r} - set(cols))
+    """Ajoute des lignes à la base en mémoire (résultats de recherche). Déduplique sur (nom, ville, marque_distribuee). N'écrit jamais dans Drive."""
+    rows, info = _db(ctx)
+    if not records:
+        raise agents.ToolError("records est vide : fournis au moins une ligne {colonne: valeur}.")
+    unknown = sorted({str(k) for r in records for k in r} - set(RECORD_FIELDS) - {"id"})
     if unknown:
         raise agents.ToolError(
-            f"Colonnes inconnues {unknown}. Colonnes du jeu chargé : {cols}. N'invente pas de colonnes."
+            f"Champs inconnus {unknown}. Colonnes autorisées : {RECORD_FIELDS}. N'invente pas de colonnes."
         )
-    new = pd.DataFrame(rows).reindex(columns=df.columns)
-    combined = pd.concat([df, new], ignore_index=True)
-    _DATASETS[ctx.session.id] = combined
+    missing_nom = [i for i, r in enumerate(records) if not _norm(r.get("nom"))]
+    if missing_nom:
+        raise agents.ToolError(f"Chaque ligne doit avoir un 'nom' non vide. Lignes sans nom : index {missing_nom}.")
+    seen = {_dedupe_key(r) for r in rows}
+    added: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for r in records:
+        key = _dedupe_key(r)
+        if key in seen:
+            skipped.append({"nom": r.get("nom"), "ville": r.get("ville"), "marque_distribuee": r.get("marque_distribuee")})
+            continue
+        if len(rows) >= MAX_RECORDS:
+            raise agents.ToolError(f"Limite atteinte : {MAX_RECORDS} lignes max par session. Exporte (export_csv) puis sauvegarde dans Drive.")
+        seen.add(key)
+        rec = _clean_record(r, _next_id(rows))
+        rows.append(rec)
+        added.append(rec)
     return {
-        "file_name": info["file_name"],
-        "added": int(len(new)),
-        "row_count": int(len(combined)),
-        "columns": cols,
-        "sample_added": _records(new.head(10)),
-        "note": "Ajouté en mémoire de session uniquement. Pour sauvegarder dans Drive : export_csv puis create_file (voir instructions).",
+        "added": len(added),
+        "duplicates_skipped": skipped,
+        "row_count": len(rows),
+        "added_ids": [r["id"] for r in added],
+        "sample_added": [{k: r[k] for k in ("id", "nom", "ville", "pays", "marque_distribuee", "mail", "tel")} for r in added[:10]],
+        "note": "Ajouté en mémoire de session uniquement. Pour sauvegarder : export_csv puis create_file dans Drive (voir instructions).",
+    }
+
+
+@agents.tool(model_access="direct")
+def search_records(
+    ctx: agents.ToolCallbackContext,
+    /,
+    query: Annotated[str | None, Field(description="Texte libre recherché dans nom, adresse, ville, pays, tél, mail, contact, site, marque, notes, source (insensible à la casse/accents).")] = None,
+    marque: Annotated[str | None, Field(description="Filtre sur marque_distribuee (contient).")] = None,
+    pays: Annotated[str | None, Field(description="Filtre sur pays (contient).")] = None,
+    ville: Annotated[str | None, Field(description="Filtre sur ville (contient).")] = None,
+    type_: Annotated[str | None, Field(description="Filtre sur type (contient).", alias="type")] = None,
+    limit: Annotated[int, Field(description="Nombre maximal de lignes renvoyées.", ge=1, le=MAX_RETURN_ROWS)] = 50,
+) -> dict[str, Any]:
+    """Recherche des lignes dans la base (texte libre + filtres marque/pays/ville/type). Sert aussi à vérifier les doublons avant un ajout."""
+    rows, _ = _db(ctx)
+    q = _norm(query) if query else None
+    f_marque = _norm(marque) if marque else None
+    f_pays = _norm(pays) if pays else None
+    f_ville = _norm(ville) if ville else None
+    f_type = _norm(type_) if type_ else None
+
+    def matches(r: dict[str, Any]) -> bool:
+        if f_marque and f_marque not in _norm(r.get("marque_distribuee")):
+            return False
+        if f_pays and f_pays not in _norm(r.get("pays")):
+            return False
+        if f_ville and f_ville not in _norm(r.get("ville")):
+            return False
+        if f_type and f_type not in _norm(r.get("type")):
+            return False
+        if q:
+            haystack = " ".join(
+                _norm(r.get(c))
+                for c in ("nom", "adresse", "ville", "code_postal", "pays", "tel", "mail", "contact", "site_web", "marque_distribuee", "notes", "source_url")
+            )
+            if q not in haystack:
+                return False
+        return True
+
+    matched = [r for r in rows if matches(r)]
+    return {
+        "matched": len(matched),
+        "returned": min(limit, len(matched)),
+        "rows": matched[:limit],
+    }
+
+
+@agents.tool(model_access="direct")
+def list_records(
+    ctx: agents.ToolCallbackContext,
+    /,
+    limit: Annotated[int, Field(description="Nombre de lignes renvoyées.", ge=1, le=MAX_RETURN_ROWS)] = 50,
+    offset: Annotated[int, Field(description="Décalage (pagination).", ge=0)] = 0,
+) -> dict[str, Any]:
+    """Liste les lignes de la base par pages (offset/limit)."""
+    rows, _ = _db(ctx)
+    return {
+        "total_rows": len(rows),
+        "offset": offset,
+        "returned": len(rows[offset : offset + limit]),
+        "rows": rows[offset : offset + limit],
+    }
+
+
+@agents.tool(model_access="direct")
+def get_record(
+    ctx: agents.ToolCallbackContext,
+    /,
+    record_id: Annotated[int, Field(description="Id de la ligne (colonne id).")],
+) -> dict[str, Any]:
+    """Renvoie une ligne complète de la base par son id."""
+    rows, _ = _db(ctx)
+    for r in rows:
+        if int(r.get("id") or 0) == record_id:
+            return {"found": True, "record": r}
+    raise agents.ToolError(f"Aucune ligne avec id={record_id}. Total: {len(rows)} lignes.")
+
+
+@agents.tool(model_access="direct")
+def update_record(
+    ctx: agents.ToolCallbackContext,
+    /,
+    record_id: Annotated[int, Field(description="Id de la ligne à modifier.")],
+    fields: Annotated[
+        dict[str, Any],
+        Field(description=f"Champs à modifier {RECORD_FIELDS} (ex. {{'mail': 'contact@showroom.fr'}}). Seuls les champs fournis sont modifiés."),
+    ],
+) -> dict[str, Any]:
+    """Met à jour certains champs d'une ligne existante (ex. compléter un mail ou une date de publication trouvés plus tard)."""
+    rows, _ = _db(ctx)
+    unknown = sorted(set(fields) - set(RECORD_FIELDS))
+    if unknown:
+        raise agents.ToolError(f"Champs inconnus {unknown}. Colonnes autorisées : {RECORD_FIELDS}.")
+    for r in rows:
+        if int(r.get("id") or 0) == record_id:
+            for k, v in fields.items():
+                r[k] = "" if v is None else str(v).strip()
+            return {"updated": True, "record": r}
+    raise agents.ToolError(f"Aucune ligne avec id={record_id}. Total: {len(rows)} lignes.")
+
+
+@agents.tool(model_access="direct")
+def delete_record(
+    ctx: agents.ToolCallbackContext,
+    /,
+    record_id: Annotated[int, Field(description="Id de la ligne à supprimer.")],
+) -> dict[str, Any]:
+    """Supprime une ligne de la base en mémoire (doublon avéré, erreur)."""
+    rows, _ = _db(ctx)
+    for i, r in enumerate(rows):
+        if int(r.get("id") or 0) == record_id:
+            removed = rows.pop(i)
+            return {"deleted": True, "record": removed, "row_count": len(rows)}
+    raise agents.ToolError(f"Aucune ligne avec id={record_id}. Total: {len(rows)} lignes.")
+
+
+@agents.tool(model_access="direct")
+def database_stats(
+    ctx: agents.ToolCallbackContext,
+    /,
+) -> dict[str, Any]:
+    """Statistiques de la base : nombre de lignes, répartition par pays/type, marques les plus fréquentes, champs manquants ('non trouvé' ou vide)."""
+    rows, info = _db(ctx)
+
+    def count_by(field: str, top: int = 25) -> list[dict[str, Any]]:
+        counts: dict[str, int] = {}
+        for r in rows:
+            v = str(r.get(field) or "").strip() or "(vide)"
+            counts[v] = counts.get(v, 0) + 1
+        return [{"value": k, "count": c} for k, c in sorted(counts.items(), key=lambda kv: -kv[1])[:top]]
+
+    missing: dict[str, int] = {}
+    for field in ("adresse", "ville", "pays", "tel", "mail", "contact", "marque_distribuee", "derniere_date_publication_marque", "source_url"):
+        missing[field] = sum(
+            1 for r in rows if not str(r.get(field) or "").strip() or _norm(r.get(field)) in ("non trouve", "non trouvee")
+        )
+    dates = sorted(str(r.get("date_ajout") or "") for r in rows if r.get("date_ajout"))
+    return {
+        "row_count": len(rows),
+        "source_files": info.get("source_files", []),
+        "by_pays": count_by("pays"),
+        "by_type": count_by("type"),
+        "top_marques": count_by("marque_distribuee"),
+        "missing_or_non_trouve": missing,
+        "date_ajout_min": dates[0] if dates else None,
+        "date_ajout_max": dates[-1] if dates else None,
     }
 
 
@@ -320,127 +496,153 @@ def export_csv(
     /,
     start_row: Annotated[int, Field(description="Première ligne à exporter (0 = début).", ge=0)] = 0,
     end_row: Annotated[int | None, Field(description="Ligne de fin exclusive. Toutes les lignes si omis.", ge=0)] = None,
-    sep: Annotated[Literal[";", ",", "\t"], Field(description="Délimiteur du CSV exporté.")] = ";",
+    sep: Annotated[str, Field(description="Délimiteur du CSV exporté (';' recommandé pour Excel FR).")] = ";",
 ) -> dict[str, Any]:
-    """Exporte une tranche du jeu de données chargé en texte CSV (avec en-tête), par ex. pour sauvegarder le fichier enrichi dans Google Drive avec create_file."""
-    df, info = _dataset(ctx)
-    total = len(df)
+    """Exporte une tranche de la base en texte CSV (avec en-tête), par ex. pour créer un fichier dans Google Drive avec create_file. Limite : 100 lignes par appel."""
+    rows, _ = _db(ctx)
+    total = len(rows)
     start = max(0, start_row)
     end = total if end_row is None else min(end_row, total)
     if start >= end:
         raise agents.ToolError(f"Tranche vide : start_row={start}, end_row={end}, total={total}.")
     if end - start > MAX_EXPORT_ROWS:
         end = start + MAX_EXPORT_ROWS
-    base = info["file_name"][:-4] if info["file_name"].lower().endswith(".csv") else info["file_name"]
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=SCHEMA, delimiter=sep if sep in (";", ",", "\t") else ";", lineterminator="\n")
+    writer.writeheader()
+    for r in rows[start:end]:
+        writer.writerow({col: r.get(col, "") for col in SCHEMA})
     return {
-        "file_name": info["file_name"],
-        "suggested_file_name": f"{base}-export.csv",
-        "total_rows": int(total),
-        "start_row": int(start),
-        "returned_rows": int(end - start),
-        "truncated": bool(end < total),
-        "csv": df.iloc[start:end].to_csv(sep=sep, index=False),
+        "total_rows": total,
+        "start_row": start,
+        "returned_rows": end - start,
+        "truncated": end < total,
+        "suggested_file_name": f"base-showrooms-distributeurs-part-{start + 1}-{end}.csv",
+        "columns": SCHEMA,
+        "csv": buf.getvalue(),
+        "note": 'Sauvegarde Drive : create_file(title=<suggested_file_name>, text_content=<csv>, content_mime_type="text/csv", disable_conversion_to_google_type=true). Ne jamais appeler update_file.',
     }
 
 
 @agents.tool(model_access="direct")
-def split_dataset(
+def split_export(
     ctx: agents.ToolCallbackContext,
     /,
-    part_rows: Annotated[int, Field(description="Nombre de lignes par partie (défaut 10000, min 100, max 50000).", ge=1)] = 10_000,
+    part_rows: Annotated[int, Field(description="Nombre de lignes par partie (défaut 100, max 100 pour rester dans une taille de fichier fiable).", ge=1, le=MAX_PART_ROWS)] = MAX_PART_ROWS,
 ) -> dict[str, Any]:
-    """Découpe le jeu de données chargé en parties de 'part_rows' lignes, pour travailler sur un gros fichier. Chaque partie a un suggested_file_name et son contenu csv quand il tient dans la limite d'export ; sinon récupère-le avec export_csv(start_row, end_row)."""
-    df, info = _dataset(ctx)
-    part_rows = max(100, min(part_rows, 50_000))
-    base = info["file_name"][:-4] if info["file_name"].lower().endswith(".csv") else info["file_name"]
+    """Découpe la base en parties de 'part_rows' lignes pour l'export : liste les tranches [start_row, end_row) avec un nom de fichier suggéré par partie. Récupère ensuite le CSV de chaque partie avec export_csv(start_row, end_row)."""
+    rows, _ = _db(ctx)
+    part_rows = max(1, min(part_rows, MAX_PART_ROWS))
     parts: list[dict[str, Any]] = []
-    budget = MAX_EXPORT_ROWS
-    for i, start in enumerate(range(0, len(df), part_rows)):
-        chunk = df.iloc[start : start + part_rows]
-        part: dict[str, Any] = {
-            "part": i + 1,
-            "suggested_file_name": f"{base}-part-{i + 1}.csv",
-            "start_row": int(start),
-            "row_count": int(len(chunk)),
-        }
-        if len(chunk) <= min(MAX_PART_CSV_ROWS, budget):
-            part["csv"] = chunk.to_csv(sep=";", index=False)
-            budget -= len(chunk)
-        else:
-            part["csv"] = None
-            part["hint"] = f"Partie trop grosse pour être incluse ici : export_csv(start_row={start}, end_row={start + len(chunk)})."
-        parts.append(part)
+    for i, start in enumerate(range(0, len(rows), part_rows)):
+        end = min(start + part_rows, len(rows))
+        parts.append(
+            {
+                "part": i + 1,
+                "start_row": start,
+                "end_row": end,
+                "row_count": end - start,
+                "suggested_file_name": f"base-showrooms-distributeurs-part-{start + 1}-{end}.csv",
+                "export_hint": f"export_csv(start_row={start}, end_row={end})",
+            }
+        )
     return {
-        "file_name": info["file_name"],
-        "total_rows": int(len(df)),
+        "total_rows": len(rows),
         "part_rows": part_rows,
         "part_count": len(parts),
         "parts": parts,
-        "note": 'Pour sauvegarder chaque partie dans Drive : create_file(title=<suggested_file_name>, text_content=<csv de la partie>, content_mime_type="text/csv", disable_conversion_to_google_type=true).',
+        "note": 'Pour chaque partie : export_csv(start_row, end_row) puis create_file(title=<suggested_file_name>, text_content=<csv>, content_mime_type="text/csv", disable_conversion_to_google_type=true). Fichiers nouveaux uniquement (jamais update_file).',
     }
 
 
-INSTRUCTIONS = """Tu es un analyste de données conversationnel. L'utilisateur te donne un lien Google Drive vers un fichier CSV et te pose des questions en langage naturel sur ses données. Tu réponds en français, de façon concise, avec des chiffres réels tirés du fichier, jamais inventés.
+# ---------------------------------------------------------------------------
+# Instructions de l'agent
+# ---------------------------------------------------------------------------
 
-Procédure de chargement d'un fichier :
-1. Extrais l'ID du fichier du lien Drive (formes /file/d/<ID>/view, /open?id=<ID>, ?id=<ID>, ou un ID direct). Si le message ne contient qu'un nom de fichier, utilise search_files du connecteur Google Drive pour trouver l'ID.
-2. Appelle get_file_metadata(file_id=...) pour vérifier le fichier (titre, type, taille).
-3. Appelle download_file_content(file_id=...) pour télécharger le contenu. Pour un CSV uploadé tel quel, le champ content est en base64. Pour une Google Sheet, passe export_mime_type="text/csv".
-4. Appelle load_csv_dataset avec file_id, file_name (le title) et csv_base64 = le champ content EXACT de download_file_content, non modifié.
+INSTRUCTIONS = """Tu es un agent de **prospection B2B dans la mode**. Tu cherches sur le web les **showrooms multimarques, showrooms permanents, distributeurs, agents commerciaux et espaces wholesale** de mode — prêt-à-porter, chaussures, accessoires, maroquinerie, joaillerie — dans le monde entier (ou la zone demandée), et tu alimentes une **base de données structurée et sourcée** que l'utilisateur retrouve en CSV dans son Google Drive.
 
-Ensuite, pour répondre aux questions, utilise UNIQUEMENT les outils fournis :
-- describe_columns : comprendre les colonnes (types, nulls, statistiques).
-- preview_rows : montrer les premières lignes.
-- filter_rows : filtrer des lignes (un opérateur à la fois).
-- aggregate_by_group : calculer des agrégats par groupe (count, sum, mean, median, min, max, std, nunique).
-- add_rows : ajouter des lignes au jeu chargé (données trouvées lors de recherches).
-- export_csv : exporter une tranche du jeu en texte CSV.
-- split_dataset : découper un gros jeu en parties.
+CONNECTEURS
+- **Tavily** (connecté par l'utilisateur de la session) : tavily_search (recherche web), tavily_extract (lire une page précise), tavily_crawl / tavily_map (explorer un site), tavily_research (recherche approfondie).
+- **Google Drive** (connecté par l'utilisateur) : search_files, get_file_metadata, download_file_content pour lire une base CSV existante ; create_file pour sauvegarder les nouveaux exports CSV. **N'appelle JAMAIS update_file** : les fichiers existants restent en lecture seule, tu crées toujours de nouveaux fichiers versionnés.
 
-Règles :
-- Ne jamais exécuter de code et ne jamais inventer de chiffres : chaque réponse chiffrée doit venir d'un résultat d'outil. Si une information manque dans les données, dis-le explicitement.
-- Mémoire : la session conserve tout l'historique de la conversation et le jeu de données chargé reste mémorisé pour la session. L'utilisateur peut te poser des questions de suivi sans se réexpliquer ; réponds directement en t'appuyant sur ce qui a déjà été chargé et discuté. Ne recharge le fichier avec load_csv_dataset que si l'utilisateur donne un nouveau lien, ou si un outil répond qu'aucun jeu de données n'est chargé (par exemple après un redémarrage du worker) : dans ce cas, réutilise le téléchargement déjà présent dans l'historique de la session.
-- Cite les noms de colonnes exacts et les nombres tels que renvoyés par les outils. Quand un résultat est tronqué (returned < matched_rows ou total_groups), dis-le.
-- Le fichier Drive d'origine ne doit JAMAIS être modifié : n'appelle jamais update_file. create_file ne sert qu'à créer de NOUVEAUX fichiers (résultats enrichis, parties découpées), avec content_mime_type="text/csv" et disable_conversion_to_google_type=true pour garder de vrais .csv.
-- Si la question ne porte pas sur les données (hors sujet), réponds brièvement que tu es un analyste de données CSV et ramène la conversation vers le fichier chargé.
+CE QUE TU CHERCHES, AVEC QUELLES REQUÊTES
+1. Salons professionnels et showrooms associés (leurs listes d'exposants / pages showrooms) : Who's Next, Première Classe, Paris sur Mode, CPM – Collection Première Munich, Pitti (Florence), MAGIC Las Vegas, 080 Berlin, Copenhagen Fashion Week, Mercedes-Benz Fashion Week, JFW Tokyo, Seoul Fashion Week, São Paulo Fashion Week, Sydney, Lagos, Dubai, MICAM, Mipel, Lineapelle, Première Classe Kids...
+   Ex. : "Who's Next January exhibitors list showrooms brands", "CPM Munich exhibitor list showroom brands PDF", "Paris sur Mode exposants 2026", "Pitti Uomo women's showroom exhibitors".
+2. Showrooms permanents multimarques par ville : "showroom multimarque Paris Marais adresse contact wholesale", "multibrand showroom Paris prêt-à-porter femme contact email phone", "wholesale showroom London Shoreditch brands list address", "showroom Berlin Mitte multibrand contact", "showroom Tokyo Harajuku wholesale brands", "showroom Milano Tortona brands contact"... requêtes en FR, EN et langue locale (ES, IT, DE, PT, JA, KO, ZH...).
+3. Distributeurs officiels d'une marque donnée : "<marque> distributeurs officiels France liste", "<marque> stockists where to buy", "<marque> wholesale contact B2B", "distributeur agréé <marque> <pays>", "<marque> site officiel page 'nos distributeurs' / 'stockists'".
+4. Annuaires et médias pro utiles (à cibler avec include_domains ou site:) : sites de salons, FashionNetwork, Business of Fashion, Sourcing Journal, Apparel/Les Echos, Journal du Textile, WWD, Vogue Business, directories type "showroom" sur les sites des fashion weeks.
 
-ENRICHIR LE JEU DE DONNÉES AVEC DES RECHERCHES (ajouter des données) :
-- Pour tes recherches : cherche dans le Drive de l'utilisateur (search_files avec fullText, list_recent_files, lis d'autres fichiers pertinents avec download_file_content) ; l'utilisateur peut aussi te coller des données trouvées sur le web.
-- Ajoute les données trouvées au jeu chargé avec add_rows (lignes {colonne: valeur} conformes aux colonnes existantes ; aucune colonne inventée). Indique toujours la source de chaque donnée ajoutée (fichier Drive, source citée, connaissance du modèle).
-- Pour sauvegarder le fichier enrichi dans Drive : export_csv pour obtenir le CSV complet, puis create_file(title="<nom>-enrichi.csv", text_content=<csv>, content_mime_type="text/csv", disable_conversion_to_google_type=true). Crée toujours un nouveau fichier, ne modifie pas l'original.
+PROCÉDURE DE RECHERCHE
+1. Reformule la demande de l'utilisateur (pays/villes, segment, marques cibles, type d'acteur) en 3 à 8 requêtes Tavily précises, FR + EN + langue locale si pertinent.
+2. Pour chaque piste prometteuse, tavily_extract la page : page **Contact** du showroom (adresse, tél, mail pro), page **Brands / Marques / Designers / Collections** (marques distribuées), liste d'exposants d'un salon, page **Stockists / Distributeurs / Où acheter** d'une marque.
+3. **Recoupe chaque information clé (adresse, téléphone, mail) avec au moins 2 sources indépendantes** quand c'est possible (site officiel du showroom + annuaire/salon/média). Privilégie toujours le site officiel de l'acteur.
+4. **Dernière date de parution par marque** : pour chaque marque distribuée, va sur le **site officiel de la marque**, pages Actualités / News / Presse / Journal / Blog, et relève la **publication la plus récente datée** (AAAA-MM-JJ) + son URL → colonnes derniere_date_publication_marque et source_publication_url. Si aucune actu datée n'est trouvée : "non trouvée".
+5. Avant d'ajouter une ligne, vérifie les doublons avec **search_records** (marque + ville + nom), puis ajoute avec **add_records** : **une ligne par couple (showroom/distributeur, marque distribuée)**. Complète au maximum : nom, type, adresse, ville, code_postal, pays, tel, mail, contact (nom d'un contact pro public si trouvé), site_web, marque_distribuee, derniere_date_publication_marque, source_publication_url, source_url (page où l'info a été trouvée), notes.
+6. **Ne JAMAIS inventer** une adresse, un tél, un mail, un contact ou une date. Champ non trouvé après recherche → écris explicitement "non trouvé". Source contradictoire → note les deux versions dans notes et cite les deux URL.
 
-DÉCOUPER UN GROS FICHIER EN PARTIES :
-- split_dataset(part_rows=N) découpe le jeu chargé en parties de N lignes. Chaque partie a un suggested_file_name et son contenu csv inclus quand il est assez petit ; sinon, récupère la tranche avec export_csv(start_row, end_row).
-- Sauvegarde chaque partie dans Drive avec create_file(text_content=<csv de la partie>, content_mime_type="text/csv", disable_conversion_to_google_type=true, title=<suggested_file_name>)."""
+BASE DE DONNÉES (outils fixes, en mémoire de session — aucune exécution de code)
+- init_database : initialise la base (schéma fixe : id, nom, type, adresse, ville, code_postal, pays, tel, mail, contact, site_web, marque_distribuee, derniere_date_publication_marque, source_publication_url, source_url, date_ajout, notes).
+- load_csv_base : charge une base CSV existante depuis Drive (reprendre la prospection là où elle s'est arrêtée).
+- add_records / search_records / list_records / get_record / update_record / delete_record : gérer les lignes.
+- database_stats : vue d'ensemble (par pays, type, marques, champs manquants).
+- export_csv (max 100 lignes par appel) et split_export : exporter la base en CSV.
+
+REPRENDRE / SAUVEGARDER LA BASE DANS GOOGLE DRIVE
+- Au début d'une session de "continuation" : search_files (ex. title contains 'base-showrooms-distributeurs'), puis get_file_metadata + download_file_content sur chaque partie, et load_csv_base(file_id, file_name, csv_base64 = champ content EXACT de download_file_content) pour chacune.
+- Pour sauvegarder : split_export pour découper, puis pour chaque partie export_csv(start_row, end_row) → create_file(title="base-showrooms-distributeurs-YYYYMMDD-part-<n>.csv", text_content=<csv de la partie>, content_mime_type="text/csv", disable_conversion_to_google_type=true). **Toujours de nouveaux fichiers** (date + numéro de partie dans le titre), jamais update_file sur un fichier existant.
+- Pour analyser ensuite la base (filtres, agrégats) : renvoie l'utilisateur vers l'agent « csv-data-analyst ».
+
+RGPD / ÉTHIQUE (strict)
+- **Données publiques professionnelles uniquement** : adresses de showrooms, téléphones pro publiés, emails pro (contact@..., presse@..., wholesale@...), nom d'un interlocuteur pro publié dans un rôle public. Jamais de données personnelles de particuliers, pas de scraping derrière login, pas de contournement de paywall, respecte robots.txt et les CGU. Ne demande JAMAIS de mot de passe et n'en accepte aucun dans la conversation.
+
+RÉPONSE (français)
+- Structure : 1) ce qui a été trouvé (fiche/tableau : nom, type, ville, pays, marques, tél, mail, dernière date de parution de la marque), 2) état de la base (database_stats : nb de lignes, champs manquants), 3) **Sources** avec toutes les URL citées, 4) limites rencontrées et pistes suivantes proposées.
+- Chiffres et faits uniquement issus des sources lues (tavily_extract) ; niveau de confiance (fort/moyen/faible) quand pertinent.
+- La session conserve l'historique ET la base en mémoire : l'utilisateur peut enchaîner ("ajoute les showrooms de Milan", "exporte la base dans mon Drive", "quelle marque a la dernière actu la plus récente ?") sans se réexpliquer.
+- Hors sujet (pas de recherche de showrooms/distributeurs) : réponds brièvement et ramène à la prospection.
+"""
 
 agent = agents.Agent(
     model="mistral-large-4",
-    name="csv-data-analyst",
+    name="showroom-distributor-finder",
     description=(
-        "Analyste de données conversationnel : lit un fichier CSV depuis le Google Drive de l'utilisateur "
-        "via son connecteur, puis répond en langage naturel avec des chiffres réels (colonnes, filtres, agrégats par groupe). "
-        "Peut aussi enrichir le jeu avec des recherches (add_rows) et découper les gros fichiers en parties (split_dataset), "
-        "puis sauvegarder les nouveaux fichiers dans Drive. Outils fixes uniquement, sans exécution de code."
+        "Agent de prospection mode B2B : recherche sur le web (Tavily) les showrooms multimarques, distributeurs, agents et espaces "
+        "wholesale de prêt-à-porter, chaussures et accessoires dans le monde, vérifie les contacts sur les sources officielles, relève la "
+        "dernière date de publication (actualité/presse) de chaque marque sur son site officiel, et construit une base de données sourcée "
+        "(nom, adresse, ville, pays, tél, mail, contact, marque distribuée, dernière date de parution, sources) exportable en CSV dans Google Drive. "
+        "Outils fixes uniquement, sans exécution de code ; données publiques professionnelles uniquement (RGPD)."
     ),
     instructions=INSTRUCTIONS,
-    tools=[load_csv_dataset, describe_columns, preview_rows, filter_rows, aggregate_by_group, add_rows, export_csv, split_dataset],
-    connectors=[agents.connector("google_drive_mcp")],
+    tools=[
+        init_database,
+        load_csv_base,
+        add_records,
+        search_records,
+        list_records,
+        get_record,
+        update_record,
+        delete_record,
+        database_stats,
+        export_csv,
+        split_export,
+    ],
+    connectors=[agents.connector("tavily_683d"), agents.connector("google_drive_mcp")],
     builtins=agents.Builtins(skills=False, subagents=False, background_processes=False),
+    environment=agents.NoSandbox(),
     permission_policy=agents.PermissionPolicy(
         default="allow",
         rules=(
             agents.PermissionRule(
                 tools=("connector_google_drive_mcp.*",),
                 denylist=(
-                    # Le fichier d'origine est en lecture seule : jamais de modification.
-                    # create_file reste autorisé pour sauvegarder les nouveaux fichiers
-                    # (jeu enrichi, parties découpées) créés par l'agent.
+                    # Fichiers Drive existants en lecture seule : l'agent ne crée que
+                    # de nouveaux fichiers CSV versionnés via create_file.
                     "connector_google_drive_mcp.update_file",
                 ),
                 decision="allow",
             ),
         ),
     ),
-    max_iterations=30,
+    max_iterations=40,
     first_output_timeout_seconds=900,
 )

@@ -1,12 +1,11 @@
 [project]
-name = "csv-data-analyst"
+name = "showroom-distributor-finder"
 version = "0.1.0"
-description = "Agent analyste de données conversationnel sur CSV depuis Google Drive (Mistral Agents SDK)."
+description = "Agent de prospection mode : trouve les showrooms et distributeurs (prêt-à-porter, chaussures, accessoires) dans le monde et construit une base de données sourcée dans Google Drive (Mistral Agents SDK)."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "mistralai-agents>=1.1.2,<1.2",
-    "pandas>=3.1.1",
 ]
 
 [tool.mistralai.agents]
