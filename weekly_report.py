@@ -4,24 +4,38 @@ Pourquoi un workflow séparé : l'agent `social-media-researcher` est déployé 
 **hardened** (on-behalf-of) parce que ses connecteurs (Tavily, Bright Data) agissent
 avec l'identité de l'utilisateur. Or une exécution déclenchée par un schedule n'a
 **pas d'utilisateur déclencheur** : elle ne peut donc pas tourner directement sur le
-workflow durci de l'agent (le worker refuserait d'attester l'appelant). Ce workflow
-tourne en tant que compte de service du déploiement et utilise une **clé API
-utilisateur** liée depuis un secret du workspace pour ouvrir une vraie session sur
-l'agent ; l'agent agit alors avec les connecteurs de l'utilisateur.
+workflow durci de l'agent. Ce workflow tourne en tant que compte de service et utilise
+une **clé API utilisateur** (secret du workspace) pour démarrer une exécution du
+workflow de l'agent via l'API Workflows ; comme la requête porte la clé de
+l'utilisateur, l'exécution est attribuée à l'utilisateur et le worker durci peut
+attester l'appelant. L'agent agit alors avec les connecteurs de l'utilisateur.
 
 Pattern officiel : https://docs.mistral.ai/studio/agents/examples/private-repository-cleanup-agent
 """
 
+import json
 import os
-from datetime import timedelta
+import uuid
+from datetime import datetime, timedelta, timezone
 
 import temporalio.workflow
 
 import mistralai.workflows as workflows
 
 AGENT_NAME = "social-media-researcher"
+# IDs du workflow/agent déployé (workflow `social-media-researcher`).
+AGENT_ID = "01a21f31-27df-7293-aa7d-b3bb557acae8"
+APPLICATION_ID = "0f9939e8-70b0-4245-85fc-dfccf28505e4"
+APPLICATION_NAME = "vibe_code_web"
+# Identité de l'utilisateur (résolue via whoami) : déclarative, le worker durci
+# ré-atteste l'appelant depuis le token de l'exécution.
+PRINCIPAL = {
+    "customer_id": "2b25c5ea-aef8-42f7-960d-cb9fab5d4830",
+    "organization_id": "2b25c5ea-aef8-42f7-960d-cb9fab5d4830",
+    "workspace_id": "b3c9371e-c49a-4dd0-a8aa-08fbc8b774de",
+    "user_id": "795434f9-bb0e-4ad4-83d3-09312754165c",
+}
 SCHEDULED_AGENT_API_KEY_ENV_VAR = "SCHEDULED_AGENT_API_KEY"
-TURN_TIMEOUT_SECONDS = 2 * 3600
 
 REPORT_PROMPT = """Rapport hebdomadaire de veille réseaux sociaux — marque VANESSAWU (Vanessa Wu, marque de chaussures française).
 
@@ -37,26 +51,6 @@ Pour chaque plateforme pertinente (Instagram, Facebook, LinkedIn, TikTok, YouTub
 Règles : sources officielles ou publiques uniquement (recherche Tavily en priorité, Bright Data en complément si nécessaire) ; cite l'URL de chaque source pour chaque fait ; ne jamais inventer de chiffre — si une information n'est pas publique ou vérifiable, écris « non public » ; concentre-toi sur les 7 derniers jours.
 
 Ta réponse finale doit être le rapport complet, structuré en Markdown : (a) résumé exécutif (5 lignes max), (b) détail par plateforme, (c) faits marquants de la semaine, (d) recommandations pour la semaine prochaine, (e) liste des sources avec URL."""
-
-
-async def run_report(agent, job: str) -> str:
-    """Ouvre une session sur l'agent déployé et lance le rapport en un tour."""
-    from mistralai import agents
-
-    # Idempotence : un rejeu du même job (crash du worker) continue la même session.
-    session = await agent.start_session(idempotency_key=job)
-    state = await session.run(
-        REPORT_PROMPT,
-        idempotency_key=f"{job}:turn-0",
-        timeout=TURN_TIMEOUT_SECONDS,
-    )
-    if isinstance(state, agents.Completed):
-        # La session reste ouverte (idle 4h / lifetime 24h) pour que l'utilisateur
-        # puisse la relire et poser des questions de suivi dans Vibe / Studio.
-        return state.text or ""
-    if isinstance(state, agents.Failed):
-        raise RuntimeError(f"Agent turn failed: {state.error.message}")
-    raise RuntimeError(f"Agent turn did not complete: {state!r}")
 
 
 def _resolve_user_api_key() -> str:
@@ -76,13 +70,52 @@ def _resolve_user_api_key() -> str:
     return ""
 
 
+def build_start_input() -> dict:
+    """Input complet `SessionWorkflowStartInput` pour le workflow de l'agent durci."""
+    return {
+        "session_id": str(uuid.uuid4()),
+        "agent_id": AGENT_ID,
+        "agent_name": AGENT_NAME,
+        "application_id": APPLICATION_ID,
+        "application_name": APPLICATION_NAME,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "principal": PRINCIPAL,
+        "app_context": {"single_turn": True},
+        "initial_command": {
+            "type": "message",
+            "source": "agents_sdk",
+            "message": {
+                "role": "user",
+                "parts": [{"type": "text", "text": REPORT_PROMPT}],
+            },
+        },
+    }
+
+
+def _extract_text(execution) -> str:
+    """Extrait le texte final du résultat d'exécution (SessionWorkflowOutput)."""
+    result = getattr(execution, "result", None)
+    if result is None:
+        return ""
+    dump = result.model_dump(mode="json") if hasattr(result, "model_dump") else result
+    if isinstance(dump, dict):
+        candidates = [dump, dump.get("result") if isinstance(dump.get("result"), dict) else {}]
+        for node in candidates:
+            for key in ("final_message", "public_final_message"):
+                value = node.get(key)
+                if isinstance(value, str) and value:
+                    return value
+        return json.dumps(dump, ensure_ascii=False, indent=2)
+    return str(dump)
+
+
 @workflows.activity(
     start_to_close_timeout=timedelta(hours=2, minutes=30),
     retry_policy_max_attempts=3,
 )
 async def run_weekly_report(job: str) -> str:
-    """Activité : appelle l'agent durci avec la clé API utilisateur du secret."""
-    from mistralai import agents
+    """Démarre une exécution du workflow de l'agent avec la clé API utilisateur."""
+    from mistralai.client import Mistral
 
     api_key = _resolve_user_api_key()
     if not api_key:
@@ -91,23 +124,30 @@ async def run_weekly_report(job: str) -> str:
             "'scheduled-agent-api-key' in Mistral Studio (console.mistral.ai/secrets) and bind it "
             "to this deployment as env var SCHEDULED_AGENT_API_KEY."
         )
-    agent = agents.Agent.load_from(agent_name=AGENT_NAME, api_key=api_key)
-    return await run_report(agent, job)
+    async with Mistral(api_key=api_key) as client:
+        execution = await client.workflows.execute_workflow_async(
+            workflow_identifier=AGENT_NAME,
+            deployment_name=AGENT_NAME,
+            input=build_start_input(),
+            wait_for_result=True,
+            timeout_seconds=2 * 3600,
+            timeout_ms=2 * 3600 * 1000 + 300_000,
+        )
+    return _extract_text(execution)
 
 
 @workflows.workflow.define(
     name="weekly-social-report",
     workflow_display_name="Rapport hebdo réseaux sociaux",
     workflow_description=(
-        "Ouvre une session sur l'agent social-media-researcher (clé API utilisateur du secret "
-        "SCHEDULED_AGENT_API_KEY) et produit le rapport hebdomadaire VANESSAWU."
+        "Démarre une exécution du workflow de l'agent social-media-researcher (clé API utilisateur "
+        "du secret SCHEDULED_AGENT_API_KEY) et produit le rapport hebdomadaire VANESSAWU."
     ),
     execution_timeout=timedelta(hours=3),
 )
 class WeeklyReportWorkflow:
     @workflows.workflow.entrypoint
     async def run(self, job: str | None = None) -> str:
-        # Un job par exécution : chaque run planifié ouvre une nouvelle session sur l'agent.
         if not job:
             job = temporalio.workflow.info().workflow_id
         return await run_weekly_report(job)
