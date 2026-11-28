@@ -59,6 +59,23 @@ async def run_report(agent, job: str) -> str:
     raise RuntimeError(f"Agent turn did not complete: {state!r}")
 
 
+def _resolve_user_api_key() -> str:
+    """Lit la clé API utilisateur injectée depuis le secret bindé au déploiement.
+
+    Le binding attendu expose le secret sous ``SCHEDULED_AGENT_API_KEY``. Si le
+    binding a été mal configuré (nom de variable = valeur de la clé, préfixe
+    ``mstrl_``), le secret est quand même présent dans l'environnement sous ce
+    nom : on retombe sur cette valeur en secours.
+    """
+    key = os.environ.get(SCHEDULED_AGENT_API_KEY_ENV_VAR, "").strip()
+    if key:
+        return key
+    for name, value in os.environ.items():
+        if name.startswith("mstrl_") and value.strip():
+            return value.strip()
+    return ""
+
+
 @workflows.activity(
     start_to_close_timeout=timedelta(hours=2, minutes=30),
     retry_policy_max_attempts=3,
@@ -67,7 +84,7 @@ async def run_weekly_report(job: str) -> str:
     """Activité : appelle l'agent durci avec la clé API utilisateur du secret."""
     from mistralai import agents
 
-    api_key = os.environ.get(SCHEDULED_AGENT_API_KEY_ENV_VAR, "").strip()
+    api_key = _resolve_user_api_key()
     if not api_key:
         raise RuntimeError(
             f"Bind a user API key to {SCHEDULED_AGENT_API_KEY_ENV_VAR}: create the workspace secret "
