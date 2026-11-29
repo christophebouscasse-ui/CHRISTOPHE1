@@ -13,6 +13,7 @@ des fichiers existants).
 import base64
 import binascii
 import csv
+import difflib
 import io
 import re
 import unicodedata
@@ -79,6 +80,17 @@ def _norm(value: Any) -> str:
     s = unicodedata.normalize("NFKD", str(value))
     s = "".join(c for c in s if not unicodedata.combining(c))
     return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+
+
+def _fuzzy_contains(field_value: Any, filter_value: str) -> bool:
+    """Vrai si le filtre (déjà normalisé) est contenu dans le champ, OU si les deux
+    sont des variantes d'orthographe proches (ex. 'sevilla' vs 'seville', ratio >= 0.85)."""
+    f = _norm(field_value)
+    if not f:
+        return False
+    if filter_value in f:
+        return True
+    return difflib.SequenceMatcher(None, filter_value, f).ratio() >= 0.85
 
 
 def _db(ctx: agents.ToolCallbackContext) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -349,9 +361,9 @@ def search_records(
     ctx: agents.ToolCallbackContext,
     /,
     query: Annotated[str | None, Field(description="Texte libre recherché dans nom, adresse, ville, pays, tél, mail, contact, site, marque, notes, source (insensible à la casse/accents).")] = None,
-    marque: Annotated[str | None, Field(description="Filtre sur marque_distribuee (contient).")] = None,
-    pays: Annotated[str | None, Field(description="Filtre sur pays (contient).")] = None,
-    ville: Annotated[str | None, Field(description="Filtre sur ville (contient).")] = None,
+    marque: Annotated[str | None, Field(description="Filtre sur marque_distribuee (contient ; variantes d'orthographe acceptées).")] = None,
+    pays: Annotated[str | None, Field(description="Filtre sur pays (contient ; variantes d'orthographe acceptées, ex. Espagne/Spain).")] = None,
+    ville: Annotated[str | None, Field(description="Filtre sur ville (contient ; insensible casse/accents et variantes d'orthographe, ex. Sevilla = Séville).")] = None,
     type_: Annotated[str | None, Field(description="Filtre sur type (contient).", alias="type")] = None,
     limit: Annotated[int, Field(description="Nombre maximal de lignes renvoyées.", ge=1, le=MAX_RETURN_ROWS)] = 50,
 ) -> dict[str, Any]:
@@ -364,11 +376,11 @@ def search_records(
     f_type = _norm(type_) if type_ else None
 
     def matches(r: dict[str, Any]) -> bool:
-        if f_marque and f_marque not in _norm(r.get("marque_distribuee")):
+        if f_marque and not _fuzzy_contains(r.get("marque_distribuee"), f_marque):
             return False
-        if f_pays and f_pays not in _norm(r.get("pays")):
+        if f_pays and not _fuzzy_contains(r.get("pays"), f_pays):
             return False
-        if f_ville and f_ville not in _norm(r.get("ville")):
+        if f_ville and not _fuzzy_contains(r.get("ville"), f_ville):
             return False
         if f_type and f_type not in _norm(r.get("type")):
             return False
