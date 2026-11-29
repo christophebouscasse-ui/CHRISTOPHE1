@@ -222,21 +222,38 @@ def load_csv_base(
     csv_base64: Annotated[str, Field(description="Valeur EXACTE du champ content renvoyé par download_file_content (base64). Ne pas la modifier.")],
     max_rows: Annotated[int, Field(description="Nombre maximal de lignes lues dans ce fichier.", ge=1, le=MAX_RECORDS)] = MAX_RECORDS,
 ) -> dict[str, Any]:
-    """Charge une base CSV existante depuis Google Drive dans la session (pour continuer/agrandir la base), avec déduplication. Le fichier Drive d'origine n'est jamais modifié."""
+    """Charge une base CSV existante depuis Google Drive dans la session (pour continuer/agrandir la base), avec déduplication. Le fichier Drive d'origine n'est jamais modifié. Si le base64 est très long (> ~10 000 caractères, risque de troncature à la recopie), découpe d'abord le CSV en sous-parties (en-tête répété + quelques lignes) et charge chaque sous-partie séparément ; compare decoded_bytes au file_size de get_file_metadata pour détecter une troncature."""
     if _DB.get(ctx.session.id) is None:
         _DB[ctx.session.id] = []
         _DB_INFO[ctx.session.id] = {"created_at": _today(), "source_files": []}
     rows, info = _db(ctx)
     try:
         raw = base64.b64decode(csv_base64, validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise agents.ToolError(f"Le contenu reçu n'est pas du base64 valide ({exc}). Reprends le champ content de download_file_content tel quel.")
+    except (binascii.Error, ValueError):
+        # Tolérance contrôlée : on retire espaces/retours à la ligne et caractères hors alphabet,
+        # on complète le padding, puis on décode. La validité du CSV est vérifiée juste après
+        # (en-tête + cohérence du nombre de champs par ligne) pour détecter toute troncature/corruption.
+        cleaned = re.sub(r"[^A-Za-z0-9+/]", "", csv_base64).rstrip("=")
+        cleaned += "=" * ((-len(cleaned)) % 4)
+        try:
+            raw = base64.b64decode(cleaned, validate=False)
+        except (binascii.Error, ValueError) as exc:
+            raise agents.ToolError(
+                f"Le contenu reçu n'est pas du base64 valide ({exc}). Reprends le champ content de download_file_content tel quel, "
+                "ou découpe le CSV en plus petites parties (voir instructions)."
+            )
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         text = raw.decode("latin-1")
     if not text.strip():
         raise agents.ToolError("Le fichier téléchargé est vide.")
+    if text.count("\ufffd") > max(2, len(text) // 200):
+        raise agents.ToolError(
+            "Le contenu décodé semble corrompu (trop de caractères de remplacement). "
+            "Re-télécharge le fichier avec download_file_content et repasse le champ content EXACT, "
+            "ou découpe le CSV en parties plus petites (en-tête répété) et charge chaque partie séparément."
+        )
     try:
         dialect = csv.Sniffer().sniff(text[:4096], delimiters=";,\t")
     except csv.Error:
@@ -258,14 +275,21 @@ def load_csv_base(
             f"Le CSV ne contient pas de colonne 'nom' reconnue. En-têtes lus: {list(reader.fieldnames)}. "
             f"Colonnes attendues: {SCHEMA}."
         )
-    parsed = 0
+    raw_rows = list(reader)[:max_rows]
+    parsed = len(raw_rows)
+    # Détection de corruption (troncature au milieu du base64) : chaque ligne doit avoir le même
+    # nombre de champs que l'en-tête (les champs en trop vont sous la clé None de DictReader).
+    bad_rows = sum(1 for r in raw_rows if None in r)
+    if parsed > 4 and bad_rows > max(1, parsed // 20):
+        raise agents.ToolError(
+            f"Contenu probablement corrompu : {bad_rows}/{parsed} lignes avec un nombre de champs incohérent. "
+            "Re-télécharge le fichier (download_file_content) et repasse le champ content EXACT, "
+            "ou découpe le CSV décodé en parties plus petites (en-tête répété, ~4-8 lignes) et charge chaque partie séparément."
+        )
     added = 0
     duplicates = 0
     seen: set[tuple[str, str, str]] = {_dedupe_key(r) for r in rows}
-    for raw_row in reader:
-        parsed += 1
-        if parsed > max_rows:
-            break
+    for raw_row in raw_rows:
         raw_rec: dict[str, Any] = {}
         for h, m in mapping.items():
             if m is not None:
@@ -293,6 +317,7 @@ def load_csv_base(
     return {
         "file_id": file_id,
         "file_name": file_name,
+        "decoded_bytes": len(raw),
         "parsed_rows": parsed,
         "added": added,
         "duplicates_skipped": duplicates,
@@ -609,6 +634,7 @@ BASE DE DONNÉES (outils fixes, en mémoire de session — aucune exécution de 
 WORKFLOW INCRÉMENTAL — BASE MONDE À JOUR (OBLIGATOIRE)
 Objectif final : UNE SEULE base monde, toujours à jour. Chaque session reprend la dernière base sauvegardée dans Drive et y agglomère les nouveaux résultats (dédupliqués). La base en mémoire de session est VOLATILE (perdue si le déploiement redémarre) : la persistance passe EXCLUSIVEMENT par les exports CSV dans Drive.
 1. AU DÉBUT de toute mission de prospection : search_files(query="title contains 'base-showrooms-distributeurs' and mimeType = 'text/csv'", page_size=40). Parmi les résultats, regroupe par date YYYYMMDD dans le titre et retiens la DATE LA PLUS RÉCENTE (à défaut, le modified_time le plus récent). Ne charge QUE les parties de cette dernière date, dans l'ordre croissant des parties (part-1, part-2, ... ; à date égale, du plus ancien modified_time au plus récent) : pour chaque partie, get_file_metadata + download_file_content, puis load_csv_base(file_id, file_name, csv_base64 = champ content EXACT de download_file_content). load_csv_base déduplique automatiquement. Si aucun fichier n'existe : init_database.
+   - RÈGLE ANTI-TRONCATURE : si le champ content dépasse ~10 000 caractères, ne le passe PAS tel quel en un seul appel (risque de troncature à la recopie). Découpe d'abord le CSV décodé en sous-parties (en-tête répété + ~4 à 8 lignes chacune) via run_typescript, ré-encode chaque sous-partie en base64, puis appelle load_csv_base UNE FOIS PAR SOUS-PARTIE (les sous-parties d'un même fichier peuvent être chargées dans le même bloc d'appels, la dédup est automatique). Après chargement, compare decoded_bytes (retourné par load_csv_base) au file_size de get_file_metadata : s'ils diffèrent, le contenu était tronqué → re-télécharge et recharge (ou charge les sous-parties manquantes).
 2. Pendant la recherche : avant chaque add_records, vérifie les doublons avec search_records (nom + ville + marque) ; add_records déduplique de toute façon sur (nom, ville, marque_distribuee) — une ligne par couple (showroom/distributeur, marque distribuée).
 3. À LA FIN de chaque batch de recherche (dès que add_records a ajouté des lignes) : SAUVEGARDE AUTOMATIQUE dans Drive — split_export() pour découper en parties de ≤100 lignes, puis pour chaque partie export_csv(start_row, end_row) → create_file(title=<suggested_file_name EXACT, avec la date du jour>, text_content=<csv de la partie>, content_mime_type="text/csv", disable_conversion_to_google_type=true). Toujours de NOUVEAUX fichiers versionnés (YYYYMMDD + n° de partie), JAMAIS update_file sur un fichier existant. Confirme à l'utilisateur les noms exacts des fichiers créés.
 4. Pour analyser ensuite la base (filtres, agrégats, stats) : renvoie l'utilisateur vers l'agent « csv-data-analyst ».
