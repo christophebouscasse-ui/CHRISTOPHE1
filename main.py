@@ -58,8 +58,8 @@ TYPE_VOCABULARY = (
 
 MAX_RECORDS = 5_000
 MAX_RETURN_ROWS = 100
-MAX_EXPORT_ROWS = 100  # ~100 lignes = ~20-25 Ko de CSV, taille fiable pour create_file
-MAX_PART_ROWS = 100
+MAX_EXPORT_ROWS = 20  # ~20 lignes = ~6 Ko de CSV = ~8 Ko en base64 : recopiable en UN SEUL appel load_csv_base sans troncature
+MAX_PART_ROWS = 20
 
 # Base en mémoire, scopée par session (comme csv-data-analyst).
 _DB: dict[str, list[dict[str, Any]]] = {}
@@ -536,7 +536,7 @@ def export_csv(
     end_row: Annotated[int | None, Field(description="Ligne de fin exclusive. Toutes les lignes si omis.", ge=0)] = None,
     sep: Annotated[str, Field(description="Délimiteur du CSV exporté (';' recommandé pour Excel FR).")] = ";",
 ) -> dict[str, Any]:
-    """Exporte une tranche de la base en texte CSV (avec en-tête), par ex. pour créer un fichier dans Google Drive avec create_file. Limite : 100 lignes par appel."""
+    """Exporte une tranche de la base en texte CSV (avec en-tête), par ex. pour créer un fichier dans Google Drive avec create_file. Limite : 20 lignes par appel (taille recopiable sans troncature côté chargement)."""
     rows, _ = _db(ctx)
     total = len(rows)
     start = max(0, start_row)
@@ -566,7 +566,7 @@ def export_csv(
 def split_export(
     ctx: agents.ToolCallbackContext,
     /,
-    part_rows: Annotated[int, Field(description="Nombre de lignes par partie (défaut 100, max 100 pour rester dans une taille de fichier fiable).", ge=1, le=MAX_PART_ROWS)] = MAX_PART_ROWS,
+    part_rows: Annotated[int, Field(description="Nombre de lignes par partie (défaut 20, max 20 : chaque partie doit rester recopiable en un seul appel load_csv_base sans troncature).", ge=1, le=MAX_PART_ROWS)] = MAX_PART_ROWS,
 ) -> dict[str, Any]:
     """Découpe la base en parties de 'part_rows' lignes pour l'export : liste les tranches [start_row, end_row) avec un nom de fichier suggéré par partie. Récupère ensuite le CSV de chaque partie avec export_csv(start_row, end_row)."""
     rows, _ = _db(ctx)
@@ -629,14 +629,14 @@ BASE DE DONNÉES (outils fixes, en mémoire de session — aucune exécution de 
 - load_csv_base : charge une base CSV existante depuis Drive (reprendre la prospection là où elle s'est arrêtée).
 - add_records / search_records / list_records / get_record / update_record / delete_record : gérer les lignes.
 - database_stats : vue d'ensemble (par pays, type, marques, champs manquants).
-- export_csv (max 100 lignes par appel) et split_export : exporter la base en CSV.
+- export_csv (max 20 lignes par appel) et split_export : exporter la base en CSV.
 
 WORKFLOW INCRÉMENTAL — BASE MONDE À JOUR (OBLIGATOIRE)
 Objectif final : UNE SEULE base monde, toujours à jour. Chaque session reprend la dernière base sauvegardée dans Drive et y agglomère les nouveaux résultats (dédupliqués). La base en mémoire de session est VOLATILE (perdue si le déploiement redémarre) : la persistance passe EXCLUSIVEMENT par les exports CSV dans Drive.
 1. AU DÉBUT de toute mission de prospection : search_files(query="title contains 'base-showrooms-distributeurs' and mimeType = 'text/csv'", page_size=40). Parmi les résultats, regroupe par date YYYYMMDD dans le titre et retiens la DATE LA PLUS RÉCENTE (à défaut, le modified_time le plus récent). Ne charge QUE les parties de cette dernière date, dans l'ordre croissant des parties (part-1, part-2, ... ; à date égale, du plus ancien modified_time au plus récent) : pour chaque partie, get_file_metadata + download_file_content, puis load_csv_base(file_id, file_name, csv_base64 = champ content EXACT de download_file_content). load_csv_base déduplique automatiquement. Si aucun fichier n'existe : init_database.
-   - RÈGLE ANTI-TRONCATURE : si le champ content dépasse ~10 000 caractères, ne le passe PAS tel quel en un seul appel (risque de troncature à la recopie). Découpe d'abord le CSV décodé en sous-parties (en-tête répété + ~4 à 8 lignes chacune) via run_typescript, ré-encode chaque sous-partie en base64, puis appelle load_csv_base UNE FOIS PAR SOUS-PARTIE (les sous-parties d'un même fichier peuvent être chargées dans le même bloc d'appels, la dédup est automatique). Après chargement, compare decoded_bytes (retourné par load_csv_base) au file_size de get_file_metadata : s'ils diffèrent, le contenu était tronqué → re-télécharge et recharge (ou charge les sous-parties manquantes).
+   - RÈGLE ANTI-TRONCATURE : les parties exportées font ≤ 20 lignes (~8 000 caractères base64), donc UN SEUL appel load_csv_base par partie suffit normalement. Si un champ content dépasse ~10 000 caractères (fichier ancien plus gros), ne le passe PAS tel quel : découpe le CSV décodé en sous-parties de ~2 500-3 000 caractères (en-tête répété + quelques lignes) via run_typescript, ré-encode chaque sous-partie en base64, puis appelle load_csv_base une fois par sous-partie EN BLOCS DE 3 APPELS MAXIMUM (jamais plus dans un même message : un bloc trop gros fait échouer le tour). La dédup est automatique. Après chargement, compare decoded_bytes (retourné par load_csv_base) au file_size de get_file_metadata : s'ils diffèrent, le contenu était tronqué → re-télécharge et recharge (ou charge les sous-parties manquantes).
 2. Pendant la recherche : avant chaque add_records, vérifie les doublons avec search_records (nom + ville + marque) ; add_records déduplique de toute façon sur (nom, ville, marque_distribuee) — une ligne par couple (showroom/distributeur, marque distribuée).
-3. À LA FIN de chaque batch de recherche (dès que add_records a ajouté des lignes) : SAUVEGARDE AUTOMATIQUE dans Drive — split_export() pour découper en parties de ≤100 lignes, puis pour chaque partie export_csv(start_row, end_row) → create_file(title=<suggested_file_name EXACT, avec la date du jour>, text_content=<csv de la partie>, content_mime_type="text/csv", disable_conversion_to_google_type=true). Toujours de NOUVEAUX fichiers versionnés (YYYYMMDD + n° de partie), JAMAIS update_file sur un fichier existant. Confirme à l'utilisateur les noms exacts des fichiers créés.
+3. À LA FIN de chaque batch de recherche (dès que add_records a ajouté des lignes) : SAUVEGARDE AUTOMATIQUE dans Drive — split_export() pour découper en parties de ≤20 lignes, puis pour chaque partie export_csv(start_row, end_row) → create_file(title=<suggested_file_name EXACT, avec la date du jour>, text_content=<csv de la partie>, content_mime_type="text/csv", disable_conversion_to_google_type=true). Toujours de NOUVEAUX fichiers versionnés (YYYYMMDD + n° de partie), JAMAIS update_file sur un fichier existant. Confirme à l'utilisateur les noms exacts des fichiers créés.
 4. Pour analyser ensuite la base (filtres, agrégats, stats) : renvoie l'utilisateur vers l'agent « csv-data-analyst ».
 
 RGPD / ÉTHIQUE (strict)
