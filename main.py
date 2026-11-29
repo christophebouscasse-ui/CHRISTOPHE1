@@ -51,7 +51,8 @@ RECORD_FIELDS = SCHEMA[1:]  # "id" est attribué automatiquement
 
 TYPE_VOCABULARY = (
     "showroom multimarque, showroom permanent, distributeur, agent commercial, "
-    "boutique officielle, showroom de salon, espace wholesale, autre"
+    "boutique officielle, showroom de salon, espace wholesale, plateforme B2B, "
+    "fabricant avec canal B2B, boutique multimarque (hors périmètre), autre"
 )
 
 MAX_RECORDS = 5_000
@@ -571,6 +572,12 @@ CE QUE TU CHERCHES, AVEC QUELLES REQUÊTES
 2. Showrooms permanents multimarques par ville : "showroom multimarque Paris Marais adresse contact wholesale", "multibrand showroom Paris prêt-à-porter femme contact email phone", "wholesale showroom London Shoreditch brands list address", "showroom Berlin Mitte multibrand contact", "showroom Tokyo Harajuku wholesale brands", "showroom Milano Tortona brands contact"... requêtes en FR, EN et langue locale (ES, IT, DE, PT, JA, KO, ZH...).
 3. Distributeurs officiels d'une marque donnée : "<marque> distributeurs officiels France liste", "<marque> stockists where to buy", "<marque> wholesale contact B2B", "distributeur agréé <marque> <pays>", "<marque> site officiel page 'nos distributeurs' / 'stockists'".
 4. Annuaires et médias pro utiles (à cibler avec include_domains ou site:) : sites de salons, FashionNetwork, Business of Fashion, Sourcing Journal, Apparel/Les Echos, Journal du Textile, WWD, Vogue Business, directories type "showroom" sur les sites des fashion weeks.
+
+PÉRIMÈTRE STRICT — SHOWROOM / DISTRIBUTEUR B2B vs MAGASIN DE DÉTAIL
+- La base ne contient QUE des acteurs B2B de la distribution mode : showroom multimarque (permanent ou de salon), agence de représentation / agent commercial, distributeur officiel, plateforme wholesale B2B, fabricant avec contact B2B. Un showroom = espace de présentation / vente EN GROS aux professionnels (détaillants), souvent sur rendez-vous.
+- Un simple MAGASIN multimarque de VENTE AU DÉTAIL au consommateur final (boutique en centre commercial, rue commerçante, grand magasin, e-shop B2C) N'EST PAS un showroom ni un distributeur : NE L'AJOUTE PAS à la base. Si l'utilisateur insiste pour le garder en mémoire, mets type = "boutique multimarque (hors périmètre)" + note explicite — jamais "showroom" ni "distributeur".
+- Exemples à exclure du périmètre showroom/distributeur : RKS Shoes (CC Lagoh, Séville), Casas (Valence), Merci., Beige, boutiques Sandro/Maje, Spartoo (e-shop B2C), etc. En revanche un fabricant avec canal B2B (ex. Pikolinos, Camper via contact pro B2B) ou une plateforme wholesale B2B (ex. Polígono de Carrús) est DANS le périmètre.
+- Lors d'une correction demandée par l'utilisateur (ex. une ligne mal classée), utilise update_record pour corriger le type/les notes, ou delete_record si la ligne n'a pas sa place dans la base.
 
 PROCÉDURE DE RECHERCHE
 1. Reformule la demande de l'utilisateur (pays/villes, segment, marques cibles, type d'acteur) en 3 à 8 requêtes Tavily précises, FR + EN + langue locale si pertinent.
