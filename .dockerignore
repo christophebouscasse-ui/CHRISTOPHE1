@@ -5,3 +5,5 @@ __pycache__/
 *.py[oc]
 build/
 dist/
+.uv/
+.pytest_cache/
