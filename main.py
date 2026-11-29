@@ -530,10 +530,10 @@ def export_csv(
         "start_row": start,
         "returned_rows": end - start,
         "truncated": end < total,
-        "suggested_file_name": f"base-showrooms-distributeurs-part-{start + 1}-{end}.csv",
+        "suggested_file_name": f"base-showrooms-distributeurs-{_today().replace('-', '')}-part-{start + 1}-{end}.csv",
         "columns": SCHEMA,
         "csv": buf.getvalue(),
-        "note": 'Sauvegarde Drive : create_file(title=<suggested_file_name>, text_content=<csv>, content_mime_type="text/csv", disable_conversion_to_google_type=true). Ne jamais appeler update_file.',
+        "note": 'Sauvegarde Drive : create_file(title=<suggested_file_name> EXACT (date du jour incluse), text_content=<csv>, content_mime_type="text/csv", disable_conversion_to_google_type=true). Nouveau fichier versionné à chaque sauvegarde, jamais update_file.',
     }
 
 
@@ -555,7 +555,7 @@ def split_export(
                 "start_row": start,
                 "end_row": end,
                 "row_count": end - start,
-                "suggested_file_name": f"base-showrooms-distributeurs-part-{start + 1}-{end}.csv",
+                "suggested_file_name": f"base-showrooms-distributeurs-{_today().replace('-', '')}-part-{start + 1}-{end}.csv",
                 "export_hint": f"export_csv(start_row={start}, end_row={end})",
             }
         )
@@ -606,10 +606,12 @@ BASE DE DONNÉES (outils fixes, en mémoire de session — aucune exécution de 
 - database_stats : vue d'ensemble (par pays, type, marques, champs manquants).
 - export_csv (max 100 lignes par appel) et split_export : exporter la base en CSV.
 
-REPRENDRE / SAUVEGARDER LA BASE DANS GOOGLE DRIVE
-- Au début d'une session de "continuation" : search_files (ex. title contains 'base-showrooms-distributeurs'), puis get_file_metadata + download_file_content sur chaque partie, et load_csv_base(file_id, file_name, csv_base64 = champ content EXACT de download_file_content) pour chacune.
-- Pour sauvegarder : split_export pour découper, puis pour chaque partie export_csv(start_row, end_row) → create_file(title="base-showrooms-distributeurs-YYYYMMDD-part-<n>.csv", text_content=<csv de la partie>, content_mime_type="text/csv", disable_conversion_to_google_type=true). **Toujours de nouveaux fichiers** (date + numéro de partie dans le titre), jamais update_file sur un fichier existant.
-- Pour analyser ensuite la base (filtres, agrégats) : renvoie l'utilisateur vers l'agent « csv-data-analyst ».
+WORKFLOW INCRÉMENTAL — BASE MONDE À JOUR (OBLIGATOIRE)
+Objectif final : UNE SEULE base monde, toujours à jour. Chaque session reprend la dernière base sauvegardée dans Drive et y agglomère les nouveaux résultats (dédupliqués). La base en mémoire de session est VOLATILE (perdue si le déploiement redémarre) : la persistance passe EXCLUSIVEMENT par les exports CSV dans Drive.
+1. AU DÉBUT de toute mission de prospection : search_files(query="title contains 'base-showrooms-distributeurs' and mimeType = 'text/csv'", page_size=40). Parmi les résultats, regroupe par date YYYYMMDD dans le titre et retiens la DATE LA PLUS RÉCENTE (à défaut, le modified_time le plus récent). Ne charge QUE les parties de cette dernière date, dans l'ordre croissant des parties (part-1, part-2, ... ; à date égale, du plus ancien modified_time au plus récent) : pour chaque partie, get_file_metadata + download_file_content, puis load_csv_base(file_id, file_name, csv_base64 = champ content EXACT de download_file_content). load_csv_base déduplique automatiquement. Si aucun fichier n'existe : init_database.
+2. Pendant la recherche : avant chaque add_records, vérifie les doublons avec search_records (nom + ville + marque) ; add_records déduplique de toute façon sur (nom, ville, marque_distribuee) — une ligne par couple (showroom/distributeur, marque distribuée).
+3. À LA FIN de chaque batch de recherche (dès que add_records a ajouté des lignes) : SAUVEGARDE AUTOMATIQUE dans Drive — split_export() pour découper en parties de ≤100 lignes, puis pour chaque partie export_csv(start_row, end_row) → create_file(title=<suggested_file_name EXACT, avec la date du jour>, text_content=<csv de la partie>, content_mime_type="text/csv", disable_conversion_to_google_type=true). Toujours de NOUVEAUX fichiers versionnés (YYYYMMDD + n° de partie), JAMAIS update_file sur un fichier existant. Confirme à l'utilisateur les noms exacts des fichiers créés.
+4. Pour analyser ensuite la base (filtres, agrégats, stats) : renvoie l'utilisateur vers l'agent « csv-data-analyst ».
 
 RGPD / ÉTHIQUE (strict)
 - **Données publiques professionnelles uniquement** : adresses de showrooms, téléphones pro publiés, emails pro (contact@..., presse@..., wholesale@...), nom d'un interlocuteur pro publié dans un rôle public. Jamais de données personnelles de particuliers, pas de scraping derrière login, pas de contournement de paywall, respecte robots.txt et les CGU. Ne demande JAMAIS de mot de passe et n'en accepte aucun dans la conversation.
