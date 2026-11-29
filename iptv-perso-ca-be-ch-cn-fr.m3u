@@ -1,7 +1,7 @@
 #EXTM3U
-# Playlist PERSO CA+BE+CH+CN+FR - generee le 2026-11-29 depuis iptv-org
-# Par pays: CA=263, BE=60, CH=137, CN=157, FR=231 -> 809 chaines uniques apres dedoublonnage
-# Version LEGERE (chargement rapide sur Fire Stick) - monde entier: voir iptv-monde-perso.m3u
+# Playlist PERSO CA+BE+CH+CN+FR - regeneree le 2026-11-29 depuis iptv-org
+# Par pays: CA=263, BE=60, CH=137, CN=157, FR=231 -> 809 chaines uniques
+# Version LEGERE (chargement rapide sur Fire Stick) - monde entier: iptv-monde-perso.m3u
 #EXTINF:-1 tvg-id="3ABNCanada.ca@SD" tvg-logo="https://i.imgur.com/U99CsEc.png" group-title="Religious",3ABN Canada (720p)
 https://3abn.bozztv.com/3abncanada/3ABN/master.m3u8
 #EXTINF:-1 tvg-id="5AABTV.ca@SD" tvg-logo="https://i.imgur.com/jrGrfof.png" group-title="Entertainment",5AAB TV (720p) [Not 24/7]

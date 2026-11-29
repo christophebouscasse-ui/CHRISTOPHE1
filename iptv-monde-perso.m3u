@@ -1,6 +1,6 @@
 #EXTM3U
-# Playlist PERSO "MONDE" - generee le 2026-11-29 depuis iptv-org (github.com/iptv-org/iptv)
-# 11589 chaines uniques, contenu adulte (XXX) filtre (0 entrees exclues)
+# Playlist PERSO "MONDE" - regeneree le 2026-11-29 depuis iptv-org (github.com/iptv-org/iptv)
+# 11589 chaines uniques (dedupe par URL, contenu adulte filtre)
 # A charger dans TiviMate / IPTV Smarters / OTT Navigator / VLC (Ouvrir un flux reseau)
 # Astuce: pour les chaines [Geo-blocked], activer un VPN sur le pays concerne
 #EXTINF:-1 tvg-id="00sReplay.us@SD" tvg-logo="https://images.pluto.tv/channels/62ba60f059624e000781c436/colorLogoPNG.png" group-title="Movies",00s Replay
