@@ -1,7 +1,7 @@
 [project]
-name = "mail-sender-agent"
+name = "mutuelle-mail-test-agent"
 version = "0.1.0"
-description = "Agent one-shot d'envoi d'email via le connecteur Gmail"
+description = "Agent de test : trouve la mutuelle et la facture de gouttiere dentaire dans Drive/Gmail, cree un brouillon de mail puis le met a la corbeille (TRASH) sans rien envoyer"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
